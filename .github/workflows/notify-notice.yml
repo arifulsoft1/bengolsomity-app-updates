@@ -35,11 +35,13 @@ jobs:
           import requests
           import xml.etree.ElementTree as ET
           from pathlib import Path
+          from urllib.parse import quote
           from google.oauth2 import service_account
           from google.auth.transport.requests import Request
 
-          FEED_URL = "https://bengolsomity.blogspot.com/feeds/posts/default/-/%E0%A6%A8%E0%A7%8B%E0%A6%9F%E0%A6%BF%E0%A6%B6?alt=rss"
           PROJECT_ID = "bengol-somity"
+          BLOG_URL = "https://bengolsomity.blogspot.com"
+          LABELS = ["নোটিশ", "বদলি", "নিয়োগ", "অফিস আদেশ"]
           STATE_FILE = Path(".github/notice-state.json")
 
           service_json = json.loads(os.environ["FIREBASE_SERVICE_ACCOUNT_JSON"])
@@ -49,90 +51,121 @@ jobs:
           )
           credentials.refresh(Request())
 
-          response = requests.get(FEED_URL, timeout=30)
-          response.raise_for_status()
+          all_posts = {}
+          latest_ids = {}
 
-          root = ET.fromstring(response.content)
-          items = root.findall(".//item")
+          for label in LABELS:
+              feed_url = (
+                  BLOG_URL + "/feeds/posts/default/-/" +
+                  quote(label, safe="") + "?alt=rss"
+              )
 
-          if not items:
-              print("No notice posts found.")
-              raise SystemExit(0)
+              response = requests.get(feed_url, timeout=30)
+              response.raise_for_status()
+              root = ET.fromstring(response.content)
+              items = root.findall(".//item")
 
-          posts = []
-          for item in items:
-              title = item.findtext("title", default="নতুন নোটিশ")
-              link = item.findtext("link", default="")
-              guid = item.findtext("guid", default=link)
-              if link and guid:
-                  posts.append({
-                      "id": guid.strip(),
-                      "title": title.strip(),
-                      "link": link.strip()
-                  })
+              posts = []
+              for item in items:
+                  title = item.findtext("title", default="নতুন পোস্ট")
+                  link = item.findtext("link", default="")
+                  guid = item.findtext("guid", default=link)
 
-          if not posts:
-              print("No usable notice posts found.")
-              raise SystemExit(0)
+                  if link and guid:
+                      posts.append({
+                          "id": guid.strip(),
+                          "title": title.strip(),
+                          "link": link.strip(),
+                          "label": label
+                      })
+
+              if posts:
+                  latest_ids[label] = posts[0]["id"]
+                  for post in posts:
+                      all_posts[(label, post["id"])] = post
+
+              print(f"{label}: {len(posts)} post(s) found")
 
           STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
 
           if not STATE_FILE.exists():
               STATE_FILE.write_text(
-                  json.dumps({"last_id": posts[0]["id"]}, ensure_ascii=False),
+                  json.dumps({"last_ids": latest_ids}, ensure_ascii=False),
                   encoding="utf-8"
               )
-              print("First run: saved latest notice as baseline. No old notification sent.")
+              print("First run: saved latest posts as baseline. No old notifications sent.")
               raise SystemExit(0)
 
           state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-          last_id = state.get("last_id", "")
+          previous_ids = state.get("last_ids", {})
 
           new_posts = []
-          for post in posts:
-              if post["id"] == last_id:
-                  break
-              new_posts.append(post)
+
+          for label in LABELS:
+              feed_url = (
+                  BLOG_URL + "/feeds/posts/default/-/" +
+                  quote(label, safe="") + "?alt=rss"
+              )
+              response = requests.get(feed_url, timeout=30)
+              root = ET.fromstring(response.content)
+              items = root.findall(".//item")
+
+              for item in items:
+                  link = item.findtext("link", default="")
+                  guid = item.findtext("guid", default=link)
+                  if not link or not guid:
+                      continue
+
+                  post_id = guid.strip()
+                  if post_id == previous_ids.get(label):
+                      break
+
+                  post = all_posts.get((label, post_id))
+                  if post:
+                      new_posts.append(post)
 
           if not new_posts:
-              print("No new notices.")
-              raise SystemExit(0)
+              print("No new notice posts.")
+          else:
+              send_url = (
+                  f"https://fcm.googleapis.com/v1/projects/"
+                  f"{PROJECT_ID}/messages:send"
+              )
 
-          for post in reversed(new_posts):
-              message = {
-                  "message": {
-                      "topic": "notice",
-                      "notification": {
-                          "title": "বেঙ্গল সমিতি — নতুন নোটিশ",
-                          "body": post["title"][:200]
-                      },
-                      "data": {
-                          "url": post["link"]
-                      },
-                      "android": {
-                          "priority": "HIGH"
+              for post in reversed(new_posts):
+                  message = {
+                      "message": {
+                          "topic": "notice",
+                          "notification": {
+                              "title": f"বেঙ্গল সমিতি — নতুন {post['label']}",
+                              "body": post["title"][:200]
+                          },
+                          "data": {
+                              "url": post["link"],
+                              "label": post["label"]
+                          },
+                          "android": {
+                              "priority": "HIGH"
+                          }
                       }
                   }
-              }
 
-              send_url = f"https://fcm.googleapis.com/v1/projects/{PROJECT_ID}/messages:send"
-              result = requests.post(
-                  send_url,
-                  headers={
-                      "Authorization": f"Bearer {credentials.token}",
-                      "Content-Type": "application/json"
-                  },
-                  json=message,
-                  timeout=30
-              )
-              result.raise_for_status()
-              print("Notification sent:", post["title"])
+                  result = requests.post(
+                      send_url,
+                      headers={
+                          "Authorization": f"Bearer {credentials.token}",
+                          "Content-Type": "application/json"
+                      },
+                      json=message,
+                      timeout=30
+                  )
+                  result.raise_for_status()
+                  print("Notification sent:", post["label"], post["title"])
 
           STATE_FILE.write_text(
-              json.dumps({"last_id": posts[0]["id"]}, ensure_ascii=False),
+              json.dumps({"last_ids": latest_ids}, ensure_ascii=False),
               encoding="utf-8"
           )
-          
           PY
 
       - name: Save notice checking state
