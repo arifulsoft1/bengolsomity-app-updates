@@ -132,9 +132,10 @@ jobs:
               json.dumps({"last_id": posts[0]["id"]}, ensure_ascii=False),
               encoding="utf-8"
           )
+          
           PY
 
-            - name: Save notice checking state
+      - name: Save notice checking state
         run: |
           if [ -f .github/notice-state.json ]; then
             git config user.name "github-actions[bot]"
