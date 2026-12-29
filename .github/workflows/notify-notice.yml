@@ -1,0 +1,143 @@
+
+name: Blogger Notice Push Notification
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  send-notice:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests google-auth
+
+      - name: Check Blogger notices and send push
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import requests
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import Request
+
+          FEED_URL = "https://bengolsomity.blogspot.com/feeds/posts/default/-/%E0%A6%A8%E0%A7%8B%E0%A6%9F%E0%A6%BF%E0%A6%B6?alt=rss"
+          PROJECT_ID = "bengol-somity"
+          STATE_FILE = Path(".github/notice-state.json")
+
+          service_json = json.loads(os.environ["FIREBASE_SERVICE_ACCOUNT_JSON"])
+          credentials = service_account.Credentials.from_service_account_info(
+              service_json,
+              scopes=["https://www.googleapis.com/auth/firebase.messaging"]
+          )
+          credentials.refresh(Request())
+
+          response = requests.get(FEED_URL, timeout=30)
+          response.raise_for_status()
+
+          root = ET.fromstring(response.content)
+          items = root.findall(".//item")
+
+          if not items:
+              print("No notice posts found.")
+              raise SystemExit(0)
+
+          posts = []
+          for item in items:
+              title = item.findtext("title", default="নতুন নোটিশ")
+              link = item.findtext("link", default="")
+              guid = item.findtext("guid", default=link)
+              if link and guid:
+                  posts.append({
+                      "id": guid.strip(),
+                      "title": title.strip(),
+                      "link": link.strip()
+                  })
+
+          if not posts:
+              print("No usable notice posts found.")
+              raise SystemExit(0)
+
+          STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+          if not STATE_FILE.exists():
+              STATE_FILE.write_text(
+                  json.dumps({"last_id": posts[0]["id"]}, ensure_ascii=False),
+                  encoding="utf-8"
+              )
+              print("First run: saved latest notice as baseline. No old notification sent.")
+              raise SystemExit(0)
+
+          state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+          last_id = state.get("last_id", "")
+
+          new_posts = []
+          for post in posts:
+              if post["id"] == last_id:
+                  break
+              new_posts.append(post)
+
+          if not new_posts:
+              print("No new notices.")
+              raise SystemExit(0)
+
+          for post in reversed(new_posts):
+              message = {
+                  "message": {
+                      "topic": "notice",
+                      "notification": {
+                          "title": "বেঙ্গল সমিতি — নতুন নোটিশ",
+                          "body": post["title"][:200]
+                      },
+                      "data": {
+                          "url": post["link"]
+                      },
+                      "android": {
+                          "priority": "HIGH"
+                      }
+                  }
+              }
+
+              send_url = f"https://fcm.googleapis.com/v1/projects/{PROJECT_ID}/messages:send"
+              result = requests.post(
+                  send_url,
+                  headers={
+                      "Authorization": f"Bearer {credentials.token}",
+                      "Content-Type": "application/json"
+                  },
+                  json=message,
+                  timeout=30
+              )
+              result.raise_for_status()
+              print("Notification sent:", post["title"])
+
+          STATE_FILE.write_text(
+              json.dumps({"last_id": posts[0]["id"]}, ensure_ascii=False),
+              encoding="utf-8"
+          )
+          PY
+
+      - name: Save notice checking state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/notice-state.json
+          git diff --cached --quiet || git commit -m "Update notice notification state"
+          git push
